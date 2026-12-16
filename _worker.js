@@ -9,7 +9,7 @@ const UNSAFE_RESPONSE_HEADERS = new Set([
     "x-content-type-options"
 ]);
 
-// 2. 定义需要从请求中移除的隐私/IP相关头 (IP 隐藏)
+// 2. 定义需要从请求中移除的隐私/IP相关头 (IP  隐藏)
 const STRIP_REQUEST_HEADERS = new Set([
     "cf-connecting-ip",
     "x-forwarded-for",
