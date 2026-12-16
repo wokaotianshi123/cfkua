@@ -21,6 +21,21 @@ const STRIP_REQUEST_HEADERS = new Set([
     "x-client-ip"
 ]);
 
+// 3. 代理域名黑名单配置 (存储在 KV 中)
+// - KV 绑定名优先使用 BLACKLIST_KV，未绑定则回退到 KV
+// - KV 的 key 为 "blacklist"，内容支持每行/逗号分隔的域名，或 JSON 字符串数组
+// - 支持 example.com、*.example.com、.example.com 写法；example.com 同时匹配其子域名
+const BLACKLIST_KV_BINDING = "BLACKLIST_KV";
+const BLACKLIST_FALLBACK_KV_BINDING = "KV";
+const BLACKLIST_KEY = "blacklist";
+const BLACKLIST_CACHE_TTL = 60 * 1000; // 进程内缓存 60 秒，减少 KV 读取
+
+// 缓存结构：{ set: Set<string>, expires: number }
+const blacklistCache = {
+    set: new Set(),
+    expires: 0
+};
+
 export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
@@ -86,6 +101,18 @@ export default {
             targetUrl = new URL(actualUrlStr);
         } catch (e) {
             return new Response("Invalid URL: " + actualUrlStr, { status: 400 });
+        }
+
+        // 4.1 黑名单检查 (域名黑名单从 KV 读取)
+        const blacklist = await getBlacklist(env);
+        if (isHostBlacklisted(targetUrl.hostname, blacklist)) {
+            return new Response("Forbidden: domain is blacklisted: " + targetUrl.hostname, {
+                status: 403,
+                headers: {
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Access-Control-Allow-Origin": "*"
+                }
+            });
         }
 
         // --- 集成豆瓣镜像缓存逻辑 ---
@@ -236,6 +263,96 @@ export default {
         });
     }
 };
+
+// --- 黑名单工具 ---
+
+// 规范化单条黑名单规则为域名
+function normalizeBlacklistEntry(raw) {
+    let entry = String(raw == null ? "" : raw).trim().toLowerCase();
+    if (!entry || entry.startsWith("#")) return "";
+
+    if (entry.includes("://")) {
+        try {
+            entry = new URL(entry).hostname.toLowerCase();
+        } catch (e) {
+            return "";
+        }
+    } else {
+        entry = entry.split("/")[0];
+        // 去除端口 (IPv6 的 [::1] 形式不加处理)
+        if (!entry.startsWith("[") && entry.includes(":")) {
+            entry = entry.split(":")[0];
+        }
+    }
+
+    // 支持 *.example.com / .example.com 写法
+    entry = entry.replace(/^\*\./, "").replace(/^\.+/, "").replace(/\.+$/, "");
+    return entry;
+}
+
+// 解析 KV 中的黑名单文本，支持换行/逗号/空格/分号分隔，或 JSON 数组
+function parseBlacklist(raw) {
+    const set = new Set();
+    if (!raw) return set;
+
+    const text = String(raw).trim();
+    if (!text) return set;
+
+    let entries = null;
+    if (text.startsWith("[")) {
+        try {
+            const arr = JSON.parse(text);
+            if (Array.isArray(arr)) entries = arr.map(String);
+        } catch (e) {}
+    }
+
+    if (!entries) {
+        entries = text
+            .split(/\r?\n/)
+            .map(line => line.replace(/#.*$/, ""))
+            .join("\n")
+            .split(/[\s,;]+/);
+    }
+
+    for (const item of entries) {
+        const domain = normalizeBlacklistEntry(item);
+        if (domain) set.add(domain);
+    }
+    return set;
+}
+
+// 从 KV 读取黑名单，带进程内缓存；KV 不可用时沿用旧缓存，避免阻断正常代理
+async function getBlacklist(env) {
+    const kv = env && (env[BLACKLIST_KV_BINDING] || env[BLACKLIST_FALLBACK_KV_BINDING]);
+    if (!kv || typeof kv.get !== "function") {
+        return blacklistCache.set;
+    }
+
+    const now = Date.now();
+    if (now < blacklistCache.expires) {
+        return blacklistCache.set;
+    }
+
+    try {
+        const raw = await kv.get(BLACKLIST_KEY);
+        blacklistCache.set = parseBlacklist(raw);
+        blacklistCache.expires = Date.now() + BLACKLIST_CACHE_TTL;
+    } catch (e) {
+        console.warn("Failed to load blacklist from KV:", e);
+    }
+    return blacklistCache.set;
+}
+
+// 判断主机名是否命中黑名单 (规则本身及其所有子域名)
+function isHostBlacklisted(hostname, blacklist) {
+    const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
+    if (!host || !blacklist || blacklist.size === 0) return false;
+    if (blacklist.has(host)) return true;
+    for (const domain of blacklist) {
+        if (!domain.startsWith("[") && host.endsWith("." + domain)) return true;
+    }
+    return false;
+}
 
 // --- 重写工具类 (保持不变) ---
 class AttrRewriter {
