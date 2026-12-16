@@ -9,7 +9,7 @@ const UNSAFE_RESPONSE_HEADERS = new Set([
     "x-content-type-options"
 ]);
 
-// 2. 定义需要从请求中移除的隐私/IP相关头 (IP  隐藏)
+// 2. 定义需要从请求中移除的隐私/IP相关头 (IP 隐藏)
 const STRIP_REQUEST_HEADERS = new Set([
     "cf-connecting-ip",
     "x-forwarded-for",
@@ -21,18 +21,21 @@ const STRIP_REQUEST_HEADERS = new Set([
     "x-client-ip"
 ]);
 
-// 3. 代理域名黑名单配置 (存储在 KV 中)
+// 3. 代理黑名单配置 (域名/IP 黑名单存储在 KV 中)
 // - KV 绑定名优先使用 BLACKLIST_KV，未绑定则回退到 KV
-// - KV 的 key 为 "blacklist"，内容支持每行/逗号分隔的域名，或 JSON 字符串数组
-// - 支持 example.com、*.example.com、.example.com 写法；example.com 同时匹配其子域名
+// - KV 的 key 为 "blacklist"，内容支持每行/逗号分隔的规则，或 JSON 字符串数组
+// - 支持 example.com、*.example.com、.example.com；example.com 同时匹配其子域名
+// - 支持 IP：1.2.3.4、::1、[::1]，以及 CIDR 网段：10.0.0.0/8、2001:db8::/32
 const BLACKLIST_KV_BINDING = "BLACKLIST_KV";
 const BLACKLIST_FALLBACK_KV_BINDING = "KV";
 const BLACKLIST_KEY = "blacklist";
 const BLACKLIST_CACHE_TTL = 60 * 1000; // 进程内缓存 60 秒，减少 KV 读取
 
-// 缓存结构：{ set: Set<string>, expires: number }
+// 缓存结构：{ domains:Set, ips:Set, ranges:Array, expires:number }
 const blacklistCache = {
-    set: new Set(),
+    domains: new Set(),
+    ips: new Set(),
+    ranges: [],
     expires: 0
 };
 
@@ -266,37 +269,152 @@ export default {
 
 // --- 黑名单工具 ---
 
-// 规范化单条黑名单规则为域名
-function normalizeBlacklistEntry(raw) {
-    let entry = String(raw == null ? "" : raw).trim().toLowerCase();
-    if (!entry || entry.startsWith("#")) return "";
+// 解析 IPv4 为标准 32 位整数；非法返回 null
+function parseIPv4(str) {
+    const parts = str.split(".");
+    if (parts.length !== 4) return null;
+    let value = 0n;
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) return null;
+        if (part.length > 1 && part.startsWith("0")) return null;
+        const n = Number(part);
+        if (n > 255) return null;
+        value = (value << 8n) | BigInt(n);
+    }
+    return value;
+}
 
+// 把 IPv6 字符串解析为 128 位整数 (需先经 URL 规范化或使用完整/压缩写法)
+function parseIPv6Value(host) {
+    let text = host;
+    // 若尾部是内嵌 IPv4，先转换为两个十六进制分组
+    if (text.includes(".")) {
+        const idx = text.lastIndexOf(":");
+        if (idx === -1) return null;
+        const v4 = parseIPv4(text.slice(idx + 1));
+        if (v4 === null) return null;
+        text = text.slice(0, idx + 1) +
+            ((v4 >> 16n) & 0xffffn).toString(16) + ":" +
+            (v4 & 0xffffn).toString(16);
+    }
+
+    const halves = text.split("::");
+    if (halves.length > 2) return null;
+
+    let groups;
+    if (halves.length === 2) {
+        const left = halves[0] ? halves[0].split(":") : [];
+        const right = halves[1] ? halves[1].split(":") : [];
+        const missing = 8 - left.length - right.length;
+        if (missing < 1) return null;
+        groups = left.concat(Array(missing).fill("0"), right);
+    } else {
+        groups = text.split(":");
+    }
+    if (groups.length !== 8) return null;
+
+    let value = 0n;
+    for (const g of groups) {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+        value = (value << 16n) | BigInt(parseInt(g, 16));
+    }
+    return value;
+}
+
+// 解析 IP (v4/v6，不含 CIDR)，返回 { version, value, bits }；非法返回 null
+function parseIp(str) {
+    let s = String(str == null ? "" : str).trim().toLowerCase();
+    if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+    if (!s) return null;
+
+    // IPv4
+    if (s.includes(".") && !s.includes(":")) {
+        const v = parseIPv4(s);
+        return v === null ? null : { version: 4, value: v, bits: 32 };
+    }
+
+    // IPv6：借助 URL 解析器规范化压缩写法与内嵌 IPv4
+    if (!s.includes(":")) return null;
+    try {
+        let host = new URL("http://[" + s + "]/").hostname;
+        if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+        const value = parseIPv6Value(host);
+        if (value === null) return null;
+        // IPv4-mapped IPv6 (::ffff:a.b.c.d) 归一化为 IPv4，避免绕过 IPv4 规则
+        if ((value >> 32n) === 0xffffn) {
+            return { version: 4, value: value & 0xffffffffn, bits: 32 };
+        }
+        return { version: 6, value, bits: 128 };
+    } catch (e) {
+        return null;
+    }
+}
+
+// 将单条黑名单规则解析为内部结构；无法识别则返回 null
+function normalizeBlacklistRule(raw) {
+    let entry = String(raw == null ? "" : raw).trim().toLowerCase();
+    if (!entry || entry.startsWith("#")) return null;
+
+    // CIDR 网段，如 10.0.0.0/8、2001:db8::/32、[::1]/128
+    const cidrMatch = entry.match(/^\[?([0-9a-f:.]+)\]?\/(\d{1,3})$/);
+    if (cidrMatch) {
+        const ip = parseIp(cidrMatch[1]);
+        const prefix = Number(cidrMatch[2]);
+        if (!ip || prefix > ip.bits) return null;
+        const bits = BigInt(ip.bits);
+        const mask = (((1n << bits) - 1n) >> (bits - BigInt(prefix))) << (bits - BigInt(prefix));
+        return {
+            type: "cidr",
+            version: ip.version,
+            base: ip.value & mask,
+            mask
+        };
+    }
+
+    // 完整 URL：提取主机名
     if (entry.includes("://")) {
         try {
             entry = new URL(entry).hostname.toLowerCase();
         } catch (e) {
-            return "";
+            return null;
         }
     } else {
-        entry = entry.split("/")[0];
-        // 去除端口 (IPv6 的 [::1] 形式不加处理)
-        if (!entry.startsWith("[") && entry.includes(":")) {
-            entry = entry.split(":")[0];
+        // 去掉路径/查询/片段
+        entry = entry.split(/[/?#]/)[0];
+        // 去掉端口：IPv6 裸地址含多个冒号，不能按冒号切分
+        if (entry.startsWith("[")) {
+            const end = entry.indexOf("]");
+            if (end !== -1) entry = entry.slice(1, end);
+        } else {
+            const colonCount = (entry.match(/:/g) || []).length;
+            if (colonCount === 1) entry = entry.split(":")[0];
         }
     }
 
-    // 支持 *.example.com / .example.com 写法
+    if (entry.startsWith("[") && entry.endsWith("]")) entry = entry.slice(1, -1);
+
+    // 单个 IP
+    const ip = parseIp(entry);
+    if (ip) {
+        return { type: "ip", version: ip.version, value: ip.value };
+    }
+
+    // 域名：支持 *.example.com / .example.com 写法
     entry = entry.replace(/^\*\./, "").replace(/^\.+/, "").replace(/\.+$/, "");
-    return entry;
+    return entry ? { type: "domain", value: entry } : null;
 }
 
 // 解析 KV 中的黑名单文本，支持换行/逗号/空格/分号分隔，或 JSON 数组
 function parseBlacklist(raw) {
-    const set = new Set();
-    if (!raw) return set;
+    const blacklist = {
+        domains: new Set(),
+        ips: new Set(),
+        ranges: []
+    };
+    if (!raw) return blacklist;
 
     const text = String(raw).trim();
-    if (!text) return set;
+    if (!text) return blacklist;
 
     let entries = null;
     if (text.startsWith("[")) {
@@ -315,41 +433,69 @@ function parseBlacklist(raw) {
     }
 
     for (const item of entries) {
-        const domain = normalizeBlacklistEntry(item);
-        if (domain) set.add(domain);
+        const rule = normalizeBlacklistRule(item);
+        if (!rule) continue;
+        if (rule.type === "domain") {
+            blacklist.domains.add(rule.value);
+        } else if (rule.type === "ip") {
+            blacklist.ips.add(rule.version + ":" + rule.value.toString(16));
+        } else if (rule.type === "cidr") {
+            blacklist.ranges.push(rule);
+        }
     }
-    return set;
+    return blacklist;
 }
 
 // 从 KV 读取黑名单，带进程内缓存；KV 不可用时沿用旧缓存，避免阻断正常代理
 async function getBlacklist(env) {
     const kv = env && (env[BLACKLIST_KV_BINDING] || env[BLACKLIST_FALLBACK_KV_BINDING]);
     if (!kv || typeof kv.get !== "function") {
-        return blacklistCache.set;
+        return blacklistCache;
     }
 
     const now = Date.now();
     if (now < blacklistCache.expires) {
-        return blacklistCache.set;
+        return blacklistCache;
     }
 
     try {
         const raw = await kv.get(BLACKLIST_KEY);
-        blacklistCache.set = parseBlacklist(raw);
+        const parsed = parseBlacklist(raw);
+        blacklistCache.domains = parsed.domains;
+        blacklistCache.ips = parsed.ips;
+        blacklistCache.ranges = parsed.ranges;
         blacklistCache.expires = Date.now() + BLACKLIST_CACHE_TTL;
     } catch (e) {
         console.warn("Failed to load blacklist from KV:", e);
     }
-    return blacklistCache.set;
+    return blacklistCache;
 }
 
-// 判断主机名是否命中黑名单 (规则本身及其所有子域名)
+// 判断主机名/IP 是否命中黑名单
 function isHostBlacklisted(hostname, blacklist) {
-    const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
-    if (!host || !blacklist || blacklist.size === 0) return false;
-    if (blacklist.has(host)) return true;
-    for (const domain of blacklist) {
-        if (!domain.startsWith("[") && host.endsWith("." + domain)) return true;
+    if (!hostname || !blacklist) return false;
+    let host = String(hostname).toLowerCase().replace(/\.+$/, "");
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    if (!host) return false;
+
+    // 目标是 IP 字面量：匹配单 IP 与 CIDR 网段
+    const ip = parseIp(host);
+    if (ip) {
+        if (blacklist.ips && blacklist.ips.has(ip.version + ":" + ip.value.toString(16))) {
+            return true;
+        }
+        for (const range of (blacklist.ranges || [])) {
+            if (range.version !== ip.version) continue;
+            if ((ip.value & range.mask) === range.base) return true;
+        }
+        return false;
+    }
+
+    // 目标是域名：匹配规则本身及其所有子域名
+    if (!blacklist.domains || blacklist.domains.size === 0) return false;
+    if (blacklist.domains.has(host)) return true;
+    for (const domain of blacklist.domains) {
+        if (host.endsWith("." + domain)) return true;
     }
     return false;
 }
