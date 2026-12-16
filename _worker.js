@@ -29,6 +29,9 @@ const STRIP_REQUEST_HEADERS = new Set([
 const BLACKLIST_KV_BINDING = "BLACKLIST_KV";
 const BLACKLIST_FALLBACK_KV_BINDING = "KV";
 const BLACKLIST_KEY = "blacklist";
+// 来源 IP 黑名单 (阻止访客访问本代理)：同一 KV 命名空间下的 key
+// 内容支持单个 IP 或 CIDR，如 74.7.243.130、10.0.0.0/8、2001:db8::/32
+const CLIENT_BLACKLIST_KEY = "client_blacklist";
 const BLACKLIST_CACHE_TTL = 60 * 1000; // 进程内缓存 60 秒，减少 KV 读取
 
 // 缓存结构：{ domains:Set, ips:Set, ranges:Array, expires:number }
@@ -38,9 +41,30 @@ const blacklistCache = {
     ranges: [],
     expires: 0
 };
+const clientBlacklistCache = {
+    domains: new Set(),
+    ips: new Set(),
+    ranges: [],
+    expires: 0
+};
 
 export default {
     async fetch(request, env, ctx) {
+        // 0. 来源 IP 黑名单检查 (防止特定 IP 访问本代理，包括首页/预检请求)
+        const clientIp = getClientIp(request);
+        if (clientIp) {
+            const clientBlacklist = await getClientBlacklist(env);
+            if (isClientIpBlacklisted(clientIp, clientBlacklist)) {
+                return new Response("Forbidden: your IP is blocked", {
+                    status: 403,
+                    headers: {
+                        "Content-Type": "text/plain; charset=utf-8",
+                        "Access-Control-Allow-Origin": "*"
+                    }
+                });
+            }
+        }
+
         const url = new URL(request.url);
 
         // 1. 访问根目录，返回 UI
@@ -446,32 +470,75 @@ function parseBlacklist(raw) {
     return blacklist;
 }
 
-// 从 KV 读取黑名单，带进程内缓存；KV 不可用时沿用旧缓存，避免阻断正常代理
-async function getBlacklist(env) {
+// 从 KV 读取指定 key 的黑名单，写入对应缓存；KV 不可用时沿用旧缓存
+async function loadBlacklistFromKv(env, key, cache) {
     const kv = env && (env[BLACKLIST_KV_BINDING] || env[BLACKLIST_FALLBACK_KV_BINDING]);
     if (!kv || typeof kv.get !== "function") {
-        return blacklistCache;
+        return cache;
     }
 
     const now = Date.now();
-    if (now < blacklistCache.expires) {
-        return blacklistCache;
+    if (now < cache.expires) {
+        return cache;
     }
 
     try {
-        const raw = await kv.get(BLACKLIST_KEY);
+        const raw = await kv.get(key);
         const parsed = parseBlacklist(raw);
-        blacklistCache.domains = parsed.domains;
-        blacklistCache.ips = parsed.ips;
-        blacklistCache.ranges = parsed.ranges;
-        blacklistCache.expires = Date.now() + BLACKLIST_CACHE_TTL;
+        cache.domains = parsed.domains;
+        cache.ips = parsed.ips;
+        cache.ranges = parsed.ranges;
+        cache.expires = Date.now() + BLACKLIST_CACHE_TTL;
     } catch (e) {
-        console.warn("Failed to load blacklist from KV:", e);
+        console.warn("Failed to load blacklist from KV (" + key + "):", e);
     }
-    return blacklistCache;
+    return cache;
 }
 
-// 判断主机名/IP 是否命中黑名单
+// 目标黑名单 (KV key: blacklist)
+function getBlacklist(env) {
+    return loadBlacklistFromKv(env, BLACKLIST_KEY, blacklistCache);
+}
+
+// 来源 IP 黑名单 (KV key: client_blacklist)
+function getClientBlacklist(env) {
+    return loadBlacklistFromKv(env, CLIENT_BLACKLIST_KEY, clientBlacklistCache);
+}
+
+// 获取真实客户端 IP (Cloudflare 环境下 CF-Connecting-IP 最可靠)
+function getClientIp(request) {
+    const cfIp = request.headers.get("CF-Connecting-IP");
+    if (cfIp) return cfIp.trim();
+
+    const realIp = request.headers.get("X-Real-IP");
+    if (realIp) return realIp.trim();
+
+    const xff = request.headers.get("X-Forwarded-For");
+    if (xff) return xff.split(",")[0].trim();
+
+    return "";
+}
+
+// 判断已解析的 IP 是否命中黑名单中的单 IP 或 CIDR 网段
+function matchIpInBlacklist(ip, blacklist) {
+    if (!ip || !blacklist) return false;
+    if (blacklist.ips && blacklist.ips.has(ip.version + ":" + ip.value.toString(16))) {
+        return true;
+    }
+    for (const range of (blacklist.ranges || [])) {
+        if (range.version !== ip.version) continue;
+        if ((ip.value & range.mask) === range.base) return true;
+    }
+    return false;
+}
+
+// 判断来源 IP 是否被禁止访问 (client_blacklist 只取其中的 IP/CIDR 规则)
+function isClientIpBlacklisted(ipText, blacklist) {
+    const ip = parseIp(ipText);
+    return ip ? matchIpInBlacklist(ip, blacklist) : false;
+}
+
+// 判断目标主机名/IP 是否命中黑名单
 function isHostBlacklisted(hostname, blacklist) {
     if (!hostname || !blacklist) return false;
     let host = String(hostname).toLowerCase().replace(/\.+$/, "");
@@ -481,14 +548,7 @@ function isHostBlacklisted(hostname, blacklist) {
     // 目标是 IP 字面量：匹配单 IP 与 CIDR 网段
     const ip = parseIp(host);
     if (ip) {
-        if (blacklist.ips && blacklist.ips.has(ip.version + ":" + ip.value.toString(16))) {
-            return true;
-        }
-        for (const range of (blacklist.ranges || [])) {
-            if (range.version !== ip.version) continue;
-            if ((ip.value & range.mask) === range.base) return true;
-        }
-        return false;
+        return matchIpInBlacklist(ip, blacklist);
     }
 
     // 目标是域名：匹配规则本身及其所有子域名
